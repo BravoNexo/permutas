@@ -4,12 +4,15 @@
 (function(root){
  'use strict';
  var UNIT='01gbm',KEY='bnx:permutas:sql:01gbm:pending:v1',CHALLENGES='bnx:permutas:sql:01gbm:challenges:v1';
+ var ISSUES='bnx:permutas:sql:01gbm:issues:v1',ISSUE='solicitarCodigoCancelamentoPermuta',CONFIRM='confirmarCancelamentoPermuta';
  var UUID=/^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/,SHA=/^[a-f0-9]{64}$/;
  var WRITE=['enviarPermuta','solicitarCodigoCancelamentoPermuta','confirmarCancelamentoPermuta'];
  var ACTIONS=['teste','carregarMilitares','getInitialData','buscarMilitarPorRG','consultarPermutasFuturas','consultarHistoricoPermutas','consultarSolicitacao'].concat(WRITE);
  var rows=new Map(),labels=new Map(),activeWrite=null;
  var UNKNOWN='Não foi possível confirmar o resultado. Esta solicitação não será reenviada. Clique novamente para consultar o resultado antes de continuar.';
  var WAIT='A solicitação anterior ainda não teve o resultado confirmado. Nenhum novo envio foi feito. Aguarde e consulte novamente.';
+ var CODE_WAIT='Não foi possível confirmar a emissão. Se já recebeu o código, use Confirmar Cancelamento. Caso contrário, clique em Enviar Código para conferir e retomar o mesmo pedido.';
+ var CODE_FOUND='O código já foi gerado. Confira seu e-mail. Se recebeu o código, use Confirmar Cancelamento. Nenhum novo código foi enviado.';
  function fail(message,code){var e=new Error(message);e.code=code||'PERMUTA_SQL_CLIENT_UNAVAILABLE';return e;}
  function plain(v){return v!==null&&typeof v==='object'&&!Array.isArray(v);}
  function text(v){return String(v==null?'':v).trim();}
@@ -38,15 +41,46 @@
   try{if(value===null)root.sessionStorage.removeItem(key);else root.sessionStorage.setItem(key,JSON.stringify(value));}
   catch(_){throw fail('Não foi possível guardar a confirmação desta janela. Nenhum novo envio será feito.','PERMUTA_SQL_STORAGE_UNAVAILABLE');}
  }
- function pending(){
-  var p=storageRead(KEY);
-  if(p===null)return null;
+ function validPending(p){
   if(!plain(p)||p.v!==1||p.unit!==UNIT||!WRITE.includes(p.action)||!UUID.test(p.operationId||'')||!UUID.test(p.requestId||'')||
    typeof p.email!=='string'||p.email!==email(p.email)||!SHA.test(p.fingerprint||'')||!['pending','uncertain'].includes(p.phase)||
    p.action!=='enviarPermuta'&&(!Number.isSafeInteger(p.expectedRevision)||p.expectedRevision<0)||
    Object.keys(p).some(function(k){return !['v','unit','action','operationId','requestId','email','fingerprint','phase','expectedRevision'].includes(k);}))
    throw fail('A solicitação desta janela precisa ser conferida antes de continuar.','PERMUTA_SQL_STORAGE_INVALID');
   return p;
+ }
+ // Only issuing a code gets its own scope. An admission or an actual
+ // cancellation with an unknown result still gates all subsequent writes.
+ function issues(){
+  var list=storageRead(ISSUES);
+  if(list===null)return [];
+  if(!Array.isArray(list)||list.some(function(p){return validPending(p).action!==ISSUE;}))
+   throw fail('Não foi possível conferir os pedidos de código desta janela.','PERMUTA_SQL_STORAGE_INVALID');
+  return list;
+ }
+ function sameIssue(p,d,fp){
+  // The v1 fingerprint does not include requestId.
+  return p.requestId===d.requestId&&p.expectedRevision===d.expectedRevision&&p.email===d.email&&p.fingerprint===fp;
+ }
+ function track(p,keep){
+  if(p.action!==ISSUE)return storageWrite(KEY,keep?p:null);
+  var list=issues().filter(function(old){
+   if(!sameIssue(old,p,p.fingerprint))return true;
+   if(old.operationId!==p.operationId)throw fail(CODE_WAIT,'PERMUTA_SQL_STORAGE_INVALID');
+   return false;
+  });
+  if(keep)list.push(p);
+  if(JSON.stringify(list).length>32768)throw fail('Há muitos pedidos de código nesta janela. Confira os pedidos anteriores.','PERMUTA_SQL_STORAGE_UNAVAILABLE');
+  storageWrite(ISSUES,list.length?list:null);
+ }
+ function pending(){
+  var p=storageRead(KEY);
+  if(p===null||validPending(p).action!==ISSUE)return p;
+  // v3.68 put every operation in KEY. Copy the original identity before
+  // clearing it so even an interrupted migration can safely run again.
+  track(p,true);
+  storageWrite(KEY,null);
+  return null;
  }
  function challengeKey(requestId,address){return requestId+'|'+address;}
  function challengeMap(){
@@ -83,8 +117,8 @@
   if(value.sucesso===false||value.ok===false||value.resposta&&value.resposta.sucesso===false)throw resultError(value);
   return value;
  }
- async function post(action,data,write){
-  var c=cfg(),abort=new AbortController(),timer=setTimeout(function(){abort.abort();},45000),response,value;
+ async function post(action,data,write,timeoutMs=45000){
+  var c=cfg(),abort=new AbortController(),timer=setTimeout(function(){abort.abort();},timeoutMs),response,value;
   try{
    response=await root.fetch(c.apiUrl,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({acao:action,dados:data}),
     credentials:'omit',cache:'no-store',redirect:'error',referrerPolicy:'no-referrer',signal:abort.signal});
@@ -113,67 +147,134 @@
   if(!m||!UUID.test(m.requestId)||!Number.isSafeInteger(m.expectedRevision))
    throw fail('Atualize a consulta das permutas antes de solicitar o cancelamento.','PERMUTA_SQL_REFRESH_REQUIRED');
   var value={requestId:m.requestId,expectedRevision:m.expectedRevision,rgConsulta:rg(d.rgConsulta||d.rg),email:email(d.email||d.emailConfirmacao)};
-  if(action==='confirmarCancelamentoPermuta'){
-   var ch=challengeMap()[challengeKey(value.requestId,value.email)];
-   if(!ch||ch.expectedRevision!==value.expectedRevision)throw fail('Solicite um código para esta permuta antes de confirmar.');
-   value.challengeId=ch.challengeId;value.challengeRevision=ch.challengeRevision;value.codigo=text(d.codigo).replace(/\D/g,'');
-  }
   return value;
+ }
+ function withChallenge(value,input){
+  var ch=challengeMap()[challengeKey(value.requestId,value.email)];
+  if(!ch||ch.expectedRevision!==value.expectedRevision)throw fail('Solicite um código para esta permuta antes de confirmar.');
+  return {...value,challengeId:ch.challengeId,challengeRevision:ch.challengeRevision,codigo:text(input.codigo).replace(/\D/g,'')};
  }
  function sanitizeAdmission(value){
   var r=value.resposta||value,out={};Object.keys(r).forEach(function(k){if(k!=='linhaProcessamento')out[k]=r[k];});
   return value.resposta?Object.assign({},value,{resposta:out}):out;
  }
- async function resolve(p,currentAction,currentData,currentFingerprint){
-  var response=await post('consultarSolicitacao',{operationId:p.operationId,email:p.email},false);
+ async function receiptFor(p){
+  // Do not add a second full write timeout to a dropped code request.
+  var response;
+  try{
+   response=await post('consultarSolicitacao',{operationId:p.operationId,email:p.email},false,p.action===ISSUE?6000:45000);
+  }catch(e){
+   if(p.action!==ISSUE)throw e;
+   throw fail('Não foi possível conferir o código agora. Aguarde a conexão voltar e tente novamente. Nenhum novo pedido foi enviado.','PERMUTA_SQL_RESULT_UNCONFIRMED');
+  }
   checkResult(response);var r=response.resposta;
-  if(!plain(r)||r.operationId!==p.operationId||typeof r.found!=='boolean')throw fail(WAIT,'PERMUTA_SQL_RESULT_UNCONFIRMED');
-  if(!r.found)throw fail(WAIT,'PERMUTA_SQL_RESULT_UNCONFIRMED');
-  if(r.requestId!==p.requestId)throw fail(WAIT,'PERMUTA_SQL_RESULT_UNCONFIRMED');
-  if(p.action==='solicitarCodigoCancelamentoPermuta'&&UUID.test(r.challengeId||'')&&!Number.isSafeInteger(r.challengeRevision))r.challengeRevision=0;
+  var bad=fail(p.action===ISSUE?CODE_WAIT:WAIT,'PERMUTA_SQL_RESULT_UNCONFIRMED');
+  if(!plain(r)||r.operationId!==p.operationId||typeof r.found!=='boolean')throw bad;
+  if(!r.found){
+   if(Object.keys(r).some(function(k){return k!=='found'&&k!=='operationId';}))throw bad;
+   return null;
+  }
+  if(r.requestId!==p.requestId)throw bad;
+  if(p.action===ISSUE){
+   if(r.ok!==true||r.outcome!=='issued'||!UUID.test(r.challengeId||'')||
+    (r.challengeRevision!==undefined&&r.challengeRevision!==0))throw bad;
+   // The receipt describes the original issuance, not email delivery.
+   r.challengeRevision=0;
+  }else if(p.action===CONFIRM){
+   var ch=challengeMap()[challengeKey(p.requestId,p.email)],cancelled=r.outcome==='cancel';
+   if(!ch||ch.expectedRevision!==p.expectedRevision||ch.challengeId!==r.challengeId||
+    !['cancel','invalid-code','expired','blocked'].includes(r.outcome)||r.ok!==cancelled||
+    r.requestRevision!==p.expectedRevision+(cancelled?1:0)||
+    !Number.isSafeInteger(r.challengeRevision)||r.challengeRevision<1||
+    (r.challengeRevision!==ch.challengeRevision+1&&r.challengeRevision!==ch.challengeRevision))throw bad;
+  }else if(r.ok!==true||r.outcome!==undefined||r.challengeId!==undefined){
+   throw bad;
+  }
   rememberChallenge(response,p.email,p.expectedRevision);
-  storageWrite(KEY,null);
+  track(p,false);
+  return response;
+ }
+ async function resolve(p,currentAction,currentData,currentFingerprint){
+  var response=await receiptFor(p);
+  if(!response)throw fail(p.action===ISSUE?CODE_WAIT:WAIT,'PERMUTA_SQL_RESULT_UNCONFIRMED');
+  var r=response.resposta;
   if(currentAction==='consultarSolicitacao')return response;
-  if(p.action!==currentAction||p.fingerprint!==currentFingerprint)
-   throw fail('O resultado da solicitação anterior foi conferido. Revise os dados e clique novamente; nenhuma nova solicitação foi enviada.','PERMUTA_SQL_PREVIOUS_RESOLVED');
+  if(p.action!==currentAction||p.fingerprint!==currentFingerprint||
+     (currentAction!=='enviarPermuta'&&p.requestId!==currentData.requestId))
+   throw fail('O resultado da solicitação anterior foi conferido. Revise os dados e clique novamente. Nenhuma nova solicitação foi enviada.','PERMUTA_SQL_PREVIOUS_RESOLVED');
   if(p.action==='enviarPermuta')return {sucesso:true,resposta:{sucesso:true,requestId:p.requestId,operationId:p.operationId,
    mensagem:'Solicitação de permuta registrada com sucesso. Os e-mails de confirmação serão enviados automaticamente em instantes.',
    militarEntra:labels.get(currentData.rgEntra)||'RG '+currentData.rgEntra,militarSai:labels.get(currentData.rgSai)||'RG '+currentData.rgSai,processamentoImediato:false}};
-  if(p.action==='solicitarCodigoCancelamentoPermuta')
-   throw fail('O código anterior foi gerado, mas o envio não será repetido. Confira seu e-mail; se necessário, solicite um novo código.','PERMUTA_SQL_CODE_DELIVERY_UNCONFIRMED');
   return checkResult({sucesso:r.outcome==='cancel',resposta:{sucesso:r.outcome==='cancel',...r},mensagem:r.mensagem});
  }
  async function write(action,input){
-  var data=canonical(action,input),fp=await fingerprint(action,data),old=pending();
+  var old=pending(),data=canonical(action,input),retry=null,fp;
+  if(!old&&(action===ISSUE||action===CONFIRM)){
+   // Both buttons use the same non-secret identity. Resolve a lost issue
+   // response before requiring local challenge metadata to confirm a code.
+   var issueFp=await fingerprint(ISSUE,data);
+   retry=issues().find(function(p){return sameIssue(p,data,issueFp);});
+   if(retry){
+    var issued=await receiptFor(retry);
+    if(issued&&action===ISSUE)throw fail(CODE_FOUND,'PERMUTA_SQL_CODE_DELIVERY_UNCONFIRMED');
+    if(!issued&&action===CONFIRM)throw fail(CODE_WAIT,'PERMUTA_SQL_RESULT_UNCONFIRMED');
+    if(issued)retry=null;
+   }
+   if(action===ISSUE)fp=issueFp;
+  }
+  if(action===CONFIRM)data=withChallenge(data,input);
+  if(!fp)fp=await fingerprint(action,data);
   if(old)return resolve(old,action,data,fp);
-  var op=uuid(),requestId=action==='enviarPermuta'?uuid():data.requestId;
+  // Only a fresh, explicit click on Enviar Código can resume an unreceipted
+  // issue. The original operation ID is the SQL lock and one-time send key.
+  var op=retry?retry.operationId:uuid(),requestId=action==='enviarPermuta'?uuid():data.requestId;
   data={...data,operationId:op,requestId:requestId};
   var p={v:1,unit:UNIT,action:action,operationId:op,requestId:requestId,email:data.email,fingerprint:fp,phase:'pending'};
   if(action!=='enviarPermuta')p.expectedRevision=data.expectedRevision;
-  storageWrite(KEY,p);
+  track(p,true);
   try{
    var response=await post(action,data,true);
    var receipt=response.resposta||response;
    if(receipt.requestId!==undefined&&receipt.requestId!==requestId||receipt.operationId!==undefined&&receipt.operationId!==op||
     response.sucesso===true&&receipt.requestId!==requestId||
-    response.sucesso===true&&action==='solicitarCodigoCancelamentoPermuta'&&(!UUID.test(receipt.challengeId||'')||!Number.isSafeInteger(receipt.challengeRevision)||receipt.challengeRevision<0)){
+    action===ISSUE&&(response.sucesso===true||receipt.challengeId!==undefined)&&
+     (receipt.requestId!==requestId||!UUID.test(receipt.challengeId||'')||receipt.challengeRevision!==0)){
     var mismatch=fail(UNKNOWN,'PERMUTA_SQL_RESULT_UNCONFIRMED');mismatch.incerto=true;throw mismatch;
    }
-   // Persist challenge CAS metadata before raising an ordinary wrong-code or
-   // uncertain-delivery error. The next explicit attempt uses its new revision.
+   // A denial during a retry cannot rule out a delayed first write. Never
+   // release its identity until a valid response or receipt is available.
+   if(retry&&!receipt.challengeId)throw resultError(response);
    rememberChallenge(response,data.email,data.expectedRevision);
-   storageWrite(KEY,null);
-   checkResult(response);return action==='enviarPermuta'?sanitizeAdmission(response):response;
+   track(p,false);
   }catch(e){
-   if(e.incerto){p.phase='uncertain';storageWrite(KEY,p);}
-   else if(e.code!=='PERMUTA_SQL_STORAGE_UNAVAILABLE')storageWrite(KEY,null);
+   if(e.incerto||retry){
+    p.phase='uncertain';track(p,true);
+    if(action===ISSUE){
+     // One read only. Never retry a mutation from a timeout or a page load.
+     var found;
+     try{found=await receiptFor(p);}catch(_){/* keep scoped identity */}
+     var denied=retry&&!e.incerto&&response&&response.sucesso===false;
+     var warning=fail(found?CODE_FOUND:denied?e.message:CODE_WAIT,found?'PERMUTA_SQL_CODE_DELIVERY_UNCONFIRMED':'PERMUTA_SQL_RESULT_UNCONFIRMED');
+     warning.incerto=!found;throw warning;
+    }
+   }
    throw e;
   }
+  checkResult(response);return action==='enviarPermuta'?sanitizeAdmission(response):response;
  }
  async function read(action,input){
-  var p;
   if(action==='consultarSolicitacao'){
-   p=pending();
+   var p=pending(),explicit=plain(input)&&('operationId' in input||'email' in input);
+   if(explicit){
+    var id=text(input.operationId),address=email(input.email);
+    if(!UUID.test(id)||!address)throw fail('Confira a identificação da solicitação.');
+    if(!p||p.operationId!==id||p.email!==address)
+     p=issues().find(function(v){return v.operationId===id&&v.email===address;});
+   }else if(!p){
+    var list=issues();
+    if(list.length!==1)throw fail('Selecione a permuta para conferir o pedido de código.');
+    p=list[0];
+   }
    if(p)return resolve(p,action,{},'');
   }
   var data=canonical(action,input),value=checkResult(await post(action,data,false));
@@ -191,9 +292,9 @@
  function invoke(action,data){
   try{cfg();if(!ACTIONS.includes(action))throw fail('Esta operação não está disponível no sistema atualizado.');}
   catch(e){return Promise.reject(e);}
-  if(!WRITE.includes(action))return read(action,data);
+  if(!WRITE.includes(action)&&action!=='consultarSolicitacao')return read(action,data);
   if(activeWrite)return Promise.reject(fail('Aguarde a conclusão da solicitação em andamento. Nenhum novo envio foi feito.','PERMUTA_SQL_IN_FLIGHT'));
-  var task=write(action,data);activeWrite=task;
+  var task=action==='consultarSolicitacao'?read(action,data):write(action,data);activeWrite=task;
   return task.finally(function(){if(activeWrite===task)activeWrite=null;});
  }
  root.BNXPermutasSql=Object.freeze({invoke:invoke});

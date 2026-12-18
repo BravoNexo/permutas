@@ -3,7 +3,7 @@ window.BRAVONEXO_CONFIG = Object.freeze({
   nomeUnidade: "1º GBM",
   nomeSistema: "Sistema de Permutas",
   nomeCurto: "Permutas 1º GBM",
-  versao: "v3.68",
+  versao: "v3.69",
   brasao: "icons/permutas-cbmerj-192-v2.png",
   brasaoAlt: "Brasão do Sistema de Permutas — 1º GBM",
   sqlEnabled: true,
